@@ -63,9 +63,27 @@ if test $office_found -eq 0
 end
 
 if not command -v pandoc >/dev/null 2>&1
-    echo "Optionnel absent: pandoc (necessaire pour conversion Markdown/DOCX)"
+    echo "Optionnel absent: pandoc (necessaire pour conversion Markdown/DOCX/ODT/EPUB)"
 else
     echo "Optionnel present: pandoc"
+end
+
+if command -v cjxl >/dev/null 2>&1
+    echo "Optionnel present: libjxl (prise en charge JPEG XL)"
+else
+    echo "Optionnel absent: libjxl (necessaire pour la conversion JPEG XL .jxl)"
+end
+
+if command -v magick >/dev/null 2>&1; and magick -list format 2>/dev/null | grep -qiE '^\s*(AVIF|HEIC)\*?\s+'
+    echo "Optionnel present: libheif (prise en charge AVIF/HEIC)"
+else
+    echo "Optionnel absent: libheif (necessaire pour la conversion AVIF et HEIC/HEIF)"
+end
+
+if command -v typst >/dev/null 2>&1
+    echo "Optionnel present: typst (moteur PDF rapide pour Pandoc)"
+else
+    echo "Optionnel absent: typst (recommande pour conversion Markdown/EPUB vers PDF)"
 end
 
 echo ""
