@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Service
 ServiceTypes=KonqPopupMenu/Plugin
-MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/ogg;audio/mpeg;audio/x-wav;audio/flac;audio/ogg;audio/aac;audio/mp4;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/ogg;video/mpeg;video/3gpp;audio/mpeg;audio/x-wav;audio/flac;audio/ogg;audio/opus;audio/aac;audio/mp4;audio/x-aiff;
 X-KDE-Submenu=Convertir le media en...
-Actions=ToMP4;ToMKV;ToWebM;ToMP3;ToAAC;ToFLAC;ToWAV;ToOGG;
+Actions=ToMP4;ToMKV;ToWebM;ToMOV;ToGIF;ToMP3;ToAAC;ToM4A;ToOpus;ToFLAC;ToWAV;ToOGG;
 
 [Desktop Action ToMP4]
 Name=Video MP4 (H.264 / AAC)
@@ -20,8 +20,18 @@ Name=Video WebM (VP9 / Opus)
 Icon=video-webm
 Exec=dolphin-convert --format webm %F
 
+[Desktop Action ToMOV]
+Name=Video MOV (H.264 / AAC)
+Icon=video-x-generic
+Exec=dolphin-convert --format mov %F
+
+[Desktop Action ToGIF]
+Name=GIF anime (Video)
+Icon=image-gif
+Exec=dolphin-convert --format gif %F
+
 [Desktop Action ToMP3]
-Name=Audio MP3 (Extraction / 320k)
+Name=Audio MP3 (Extraction / VBR)
 Icon=audio-x-generic
 Exec=dolphin-convert --format mp3 %F
 
@@ -29,6 +39,16 @@ Exec=dolphin-convert --format mp3 %F
 Name=Audio AAC
 Icon=audio-x-generic
 Exec=dolphin-convert --format aac %F
+
+[Desktop Action ToM4A]
+Name=Audio M4A (AAC)
+Icon=audio-mp4
+Exec=dolphin-convert --format m4a %F
+
+[Desktop Action ToOpus]
+Name=Audio Opus (128k)
+Icon=audio-x-generic
+Exec=dolphin-convert --format opus %F
 
 [Desktop Action ToFLAC]
 Name=Audio FLAC (Lossless)
