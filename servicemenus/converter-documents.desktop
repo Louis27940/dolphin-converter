@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Service
 ServiceTypes=KonqPopupMenu/Plugin
-MimeType=application/pdf;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/msword;application/vnd.oasis.opendocument.text;text/markdown;text/html;
+MimeType=application/pdf;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/msword;application/vnd.oasis.opendocument.text;application/vnd.oasis.opendocument.spreadsheet;application/vnd.oasis.opendocument.presentation;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.openxmlformats-officedocument.presentationml.presentation;application/epub+zip;application/rtf;text/markdown;text/html;text/plain;
 X-KDE-Submenu=Convertir le document en...
-Actions=ToImages;ToPDF;ToDOCX;ToMD;ToHTML;
+Actions=ToImages;ToPDF;ToDOCX;ToODT;ToMD;ToHTML;ToEPUB;
 
 [Desktop Action ToImages]
 Name=Extraire les pages en PNG
@@ -20,6 +20,11 @@ Name=Vers DOCX
 Icon=x-office-document
 Exec=dolphin-convert --format docx %F
 
+[Desktop Action ToODT]
+Name=Vers ODT
+Icon=application-vnd.oasis.opendocument.text
+Exec=dolphin-convert --format odt %F
+
 [Desktop Action ToMD]
 Name=Vers Markdown
 Icon=text-markdown
@@ -29,3 +34,8 @@ Exec=dolphin-convert --format md %F
 Name=Vers HTML
 Icon=text-html
 Exec=dolphin-convert --format html %F
+
+[Desktop Action ToEPUB]
+Name=Vers EPUB
+Icon=application-epub+zip
+Exec=dolphin-convert --format epub %F

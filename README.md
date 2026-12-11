@@ -10,6 +10,19 @@ Convertisseur de fichiers universel, 100 % local et natif pour KDE Plasma (Dolph
 - Notifications natives KDE Plasma au demarrage et a l'achevement.
 - Moteur d'orchestration Python 3 sans aucune dependance pip.
 
+## Formats pris en charge
+
+- **Images** :
+  - Entrees : `jpg`, `jpeg`, `png`, `webp`, `avif`, `jxl`, `heic`, `heif`, `bmp`, `tiff`, `tif`, `svg`, `gif`, `ico`, `psd`, `tga`, `qoi`, `jp2`
+  - Sorties : `webp`, `png`, `jpg`, `jpeg`, `avif`, `jxl`, `heic`, `bmp`, `tiff`, `gif`, `ico`, `qoi`
+- **Audio / Video** :
+  - Video : `mp4`, `mkv`, `webm`, `mov`, `gif` (entrees : `mp4`, `mkv`, `webm`, `avi`, `mov`, `flv`, `wmv`, `m4v`, `ts`, `ogv`, `3gp`, `mpg`, `mpeg`, `m2ts`)
+  - Audio : `mp3`, `aac`, `m4a`, `opus`, `flac`, `wav`, `ogg` (entrees : video ci-dessus + `mp3`, `aac`, `flac`, `wav`, `ogg`, `m4a`, `opus`, `wma`, `aiff`, `aif`, `alac`, `amr`)
+- **Documents** :
+  - PDF vers images : `png`, `jpg`, `jpeg`, `tiff`
+  - Bureautique vers PDF : `docx`, `doc`, `odt`, `rtf`, `txt`, `md`, `html`, `htm`, `xlsx`, `xls`, `ods`, `pptx`, `ppt`, `odp`, `csv`, `epub`, `rst`, `org`, `tex`
+  - Conversions texte/markup (Pandoc) : `md`, `docx`, `html`, `odt`, `epub`, `rtf`, `txt`
+
 ## Prerequis
 
 - `python` (>= 3.10)
@@ -18,9 +31,12 @@ Convertisseur de fichiers universel, 100 % local et natif pour KDE Plasma (Dolph
 - `poppler` (`pdftoppm`)
 - `libnotify` (`notify-send`)
 
-Optionnel :
-- `libreoffice-fresh` ou `openoffice-bin` (pour documents Word/LibreOffice/OpenOffice vers PDF)
-- `pandoc-cli` (pour conversion Markdown vers DOCX/HTML et DOCX vers Markdown)
+Optionnel (installez uniquement selon les formats souhaites) :
+- `libjxl` (pour la conversion depuis/vers JPEG XL `.jxl`)
+- `libheif` (pour la conversion depuis/vers AVIF et HEIC/HEIF)
+- `libreoffice-fresh` ou `openoffice-bin` (pour documents Word/Excel/PowerPoint/LibreOffice vers PDF)
+- `pandoc-cli` (pour conversions Markdown, DOCX, ODT, HTML, EPUB, RTF, TXT)
+- `typst` (moteur PDF rapide pour Pandoc)
 
 ## Installation rapide (Espace utilisateur)
 

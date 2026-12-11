@@ -8,9 +8,12 @@ url="https://github.com/Louis27940/dolphin-converter"
 license=('MIT')
 depends=('python' 'ffmpeg' 'imagemagick' 'poppler' 'libnotify')
 optdepends=(
+    'libjxl: prise en charge du format image JPEG XL (.jxl)'
+    'libheif: prise en charge des formats image AVIF et HEIC/HEIF'
     'libreoffice-fresh: conversion des documents bureautiques vers PDF'
     'openoffice-bin: alternative pour conversion des documents bureautiques vers PDF'
-    'pandoc-cli: conversion des documents Markdown et DOCX'
+    'pandoc-cli: conversion Markdown, DOCX, ODT, HTML, EPUB, RTF et TXT'
+    'typst: moteur rapide pour la conversion Markdown/EPUB/LaTeX vers PDF'
 )
 source=("$pkgname-$pkgver.tar.gz::https://github.com/Louis27940/$pkgname/archive/v$pkgver.tar.gz")
 sha256sums=('SKIP')

@@ -1,30 +1,94 @@
 #!/usr/bin/env python3
 """Dolphin Converter - Orchestrateur universel de conversion de fichiers."""
 
+from abc import ABC, abstractmethod
 import argparse
 import concurrent.futures
+from dataclasses import dataclass
+import logging
 import os
+from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
-from pathlib import Path
-from typing import Optional
+
+logger = logging.getLogger("dolphin-convert")
+
+_VALID_FORMAT_RE = re.compile(r"^[a-z0-9]+$")
+
+
+class ConversionError(Exception):
+    """Exception de base pour les erreurs de conversion."""
+
+
+class MissingToolError(ConversionError):
+    """Exception levee lorsqu'un outil systeme obligatoire est absent."""
+
+    def __init__(self, tool_name: str, install_hint: str) -> None:
+        """Initialise l'erreur avec le nom de l'outil et l'aide d'installation."""
+        self.tool_name = tool_name
+        self.install_hint = install_hint
+        super().__init__(f"Outil requis absent: '{tool_name}'. {install_hint}")
+
+
+def _clean_format(fmt: str) -> str:
+    """Normalise une chaine de format en minuscules sans point initial."""
+    return fmt.strip().lower().lstrip(".")
+
+
+def _normalize_format(fmt: str) -> str:
+    """Valide et normalise un format cible alphanumerique sans point initial."""
+    normalized = _clean_format(fmt)
+    if not normalized or not _VALID_FORMAT_RE.match(normalized):
+        raise ConversionError(f"Format cible invalide : '{fmt}'.")
+    return normalized
+
+
+@dataclass(frozen=True)
+class ConversionOptions:
+    """Options de conversion partagees entre convert_single et run_batch."""
+
+    output_dir: Path | None = None
+    quality: str | int | None = None
+    silent: bool = False
+
 
 class NamingResolver:
     """Gestion de la resolution des chemins et de la prevention des collisions."""
 
     @staticmethod
-    def resolve_target_path(source_path: Path, target_format: str, output_dir: Optional[Path] = None) -> Path:
-        target_ext = f".{target_format.lower().lstrip('.')}"
+    def resolve_target_path(
+        source_path: Path,
+        target_format: str,
+        output_dir: Path | None = None,
+    ) -> Path:
+        """Calcule le chemin cible a partir du fichier source et du format."""
+        normalized_fmt = _normalize_format(target_format)
         directory = output_dir if output_dir is not None else source_path.parent
-        new_name = f"{source_path.stem}{target_ext}"
-        return directory / new_name
+        return directory / f"{source_path.stem}.{normalized_fmt}"
 
     @staticmethod
-    def get_unique_path(target_path: Path, reserved_paths: Optional[set[Path]] = None) -> Path:
-        is_taken = lambda p: p.exists() or (reserved_paths is not None and p in reserved_paths)
+    def get_unique_path(
+        target_path: Path,
+        reserved_paths: set[Path] | None = None,
+    ) -> Path:
+        """Retourne un chemin libre en incrementant le suffixe en cas de collision."""
+        normalized_reserved = (
+            {path.resolve() for path in reserved_paths}
+            if reserved_paths is not None
+            else None
+        )
+
+        def is_taken(candidate: Path) -> bool:
+            if os.path.lexists(candidate):
+                return True
+            if normalized_reserved is None:
+                return False
+            return candidate in reserved_paths or candidate.resolve() in normalized_reserved
+
         if not is_taken(target_path):
             return target_path
 
@@ -44,34 +108,57 @@ class Notifier:
     """Emission des notifications KDE Plasma via notify-send."""
 
     APP_NAME = "Dolphin Converter"
+    NOTIFY_TIMEOUT_SECONDS = 5
+    DISABLE_ENV_VAR = "DOLPHIN_CONVERT_NO_NOTIFY"
 
     @classmethod
     def _run_notify(cls, args: list[str]) -> None:
-        if not shutil.which("notify-send"):
+        """Execute notify-send avec timeout et gestion d'erreurs non bloquante."""
+        if os.environ.get(cls.DISABLE_ENV_VAR) == "1":
             return
+        notify_bin = shutil.which("notify-send")
+        if not notify_bin:
+            return
+        cmd = [notify_bin, *args]
         try:
-            subprocess.run(args, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError:
-            pass
+            subprocess.run(
+                cmd,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=cls.NOTIFY_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.debug("Notification bureau ignoree : %s", exc)
 
     @classmethod
     def send_start(cls, count: int, target_format: str, silent: bool = False) -> None:
+        """Envoie une notification transitoire au demarrage d'un lot."""
         if silent or count <= 0:
             return
         plural = "s" if count > 1 else ""
-        body = f"Conversion de {count} fichier{plural} vers {target_format.upper()} en cours..."
+        fmt = target_format.upper().lstrip(".")
+        body = f"Conversion de {count} fichier{plural} vers {fmt} en cours..."
         args = [
-            "notify-send",
-            "-a", cls.APP_NAME,
-            "-i", "transform-browse",
-            "--hint=int:transient:1",
+            "-a",
             cls.APP_NAME,
-            body
+            "-i",
+            "transform-browse",
+            "--hint=int:transient:1",
+            "--",
+            cls.APP_NAME,
+            body,
         ]
         cls._run_notify(args)
 
     @classmethod
-    def send_success(cls, success_count: int, target_format: str, sample_file: Optional[Path] = None) -> None:
+    def send_success(
+        cls,
+        success_count: int,
+        target_format: str,
+        sample_file: Path | None = None,
+    ) -> None:
+        """Envoie une notification recapitulative lorsque des fichiers ont reussi."""
         if success_count <= 0:
             return
         title = "Conversion terminee"
@@ -79,253 +166,762 @@ class Notifier:
             body = f"Fichier converti : {sample_file.name}"
         else:
             plural = "s" if success_count > 1 else ""
-            body = f"{success_count} fichier{plural} converti{plural} avec succes vers {target_format.upper()}."
+            fmt = target_format.upper().lstrip(".")
+            body = f"{success_count} fichier{plural} converti{plural} avec succes vers {fmt}."
 
         args = [
-            "notify-send",
-            "-a", cls.APP_NAME,
-            "-i", "document-save",
+            "-a",
+            cls.APP_NAME,
+            "-i",
+            "document-save",
+            "--",
             title,
-            body
+            body,
         ]
         cls._run_notify(args)
 
     @classmethod
     def send_error(cls, message: str) -> None:
+        """Envoie une notification critique contenant le detail des erreurs."""
         args = [
-            "notify-send",
-            "-a", cls.APP_NAME,
-            "-i", "dialog-error",
-            "-u", "critical",
+            "-a",
+            cls.APP_NAME,
+            "-i",
+            "dialog-error",
+            "-u",
+            "critical",
+            "--",
             "Erreur de conversion",
-            message
+            message,
         ]
         cls._run_notify(args)
 
 
-
-class ConversionError(Exception):
-    """Exception de base pour les erreurs de conversion."""
-    pass
-
-
-class MissingToolError(ConversionError):
-    """Exception levee lorsqu'un outil systeme obligatoire est absent."""
-    def __init__(self, tool_name: str, install_hint: str):
-        self.tool_name = tool_name
-        self.install_hint = install_hint
-        super().__init__(f"Outil requis absent: '{tool_name}'. {install_hint}")
-
-
-class BaseAdapter:
+class BaseAdapter(ABC):
     """Interface de base des adaptateurs de conversion."""
-    def can_handle(self, source_path: Path, target_format: str) -> bool:
-        raise NotImplementedError
 
-    def convert(self, source_path: Path, target_path: Path, quality: Optional[str] = None) -> Path:
-        raise NotImplementedError
+    DEFAULT_TIMEOUT_SECONDS = 600
+
+    @abstractmethod
+    def can_handle(self, source_path: Path, target_format: str) -> bool:
+        """Indique si cet adaptateur peut convertir source_path vers target_format."""
+
+    @abstractmethod
+    def convert(
+        self,
+        source_path: Path,
+        target_path: Path,
+        quality: str | int | None = None,
+    ) -> Path:
+        """Convertit source_path vers target_path et retourne le chemin produit."""
+
+    def _run_tool(
+        self,
+        cmd: list[str],
+        tool_label: str,
+        timeout: int | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Execute une commande externe avec timeout et remontee d'erreur homogene."""
+        effective_timeout = self.DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=effective_timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ConversionError(
+                f"Delai depasse pour {tool_label} ({effective_timeout}s)."
+            ) from exc
+        except OSError as exc:
+            raise ConversionError(
+                f"Impossible d'executer {tool_label} : {exc}"
+            ) from exc
+
+        if res.returncode != 0:
+            detail = (res.stderr or "").strip() or (res.stdout or "").strip()
+            if not detail:
+                detail = f"code de sortie {res.returncode}"
+            raise ConversionError(f"Erreur {tool_label} : {detail}")
+        return res
+
+    @staticmethod
+    def _cleanup_partial_file(target_path: Path, existed_before: bool) -> None:
+        """Supprime un fichier cible partiel s'il a ete cree pendant une conversion echouee."""
+        if not existed_before and os.path.lexists(target_path):
+            try:
+                target_path.unlink()
+            except OSError as exc:
+                logger.debug("Impossible de supprimer le fichier partiel %s : %s", target_path, exc)
 
 
 class ImageAdapter(BaseAdapter):
-    """Conversion d'images via ImageMagick."""
+    """Conversion d'images via ImageMagick (et repli optionnel cjxl/djxl pour JPEG XL)."""
 
-    SUPPORTED_INPUTS = {".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".tiff", ".tif", ".svg", ".gif", ".heic"}
-    SUPPORTED_TARGETS = {"webp", "png", "jpg", "jpeg", "avif", "bmp", "tiff"}
+    SUPPORTED_INPUTS = {
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+        ".avif",
+        ".jxl",
+        ".heic",
+        ".heif",
+        ".bmp",
+        ".tiff",
+        ".tif",
+        ".svg",
+        ".gif",
+        ".ico",
+        ".psd",
+        ".tga",
+        ".qoi",
+        ".jp2",
+    }
+    SUPPORTED_TARGETS = {
+        "webp",
+        "png",
+        "jpg",
+        "jpeg",
+        "avif",
+        "jxl",
+        "heic",
+        "bmp",
+        "tiff",
+        "gif",
+        "ico",
+        "qoi",
+    }
     QUALITY_MAP = {"high": "95", "medium": "80", "low": "60"}
+    FORMAT_QUALITY_PRESETS: dict[str, dict[str, str]] = {
+        "avif": {"high": "75", "medium": "60", "low": "45"},
+        "heic": {"high": "85", "medium": "75", "low": "55"},
+        "jxl": {"high": "95", "medium": "90", "low": "75"},
+    }
+    DEFAULT_QUALITIES = {
+        "jpg": "85",
+        "jpeg": "85",
+        "webp": "82",
+        "jxl": "90",
+        "avif": "60",
+        "heic": "75",
+    }
+    FORMAT_ENCODE_ARGS: dict[str, list[str]] = {
+        "jpg": ["-sampling-factor", "4:2:0", "-interlace", "Plane"],
+        "jpeg": ["-sampling-factor", "4:2:0", "-interlace", "Plane"],
+        "webp": ["-define", "webp:method=6"],
+        "jxl": ["-define", "jxl:effort=7"],
+        "avif": ["-define", "heic:speed=4"],
+        "heic": ["-define", "heic:speed=5"],
+        "ico": ["-define", "icon:auto-resize=256,128,64,48,32,16"],
+    }
+    OPAQUE_TARGETS = {"jpg", "jpeg", "bmp"}
+    SVG_RASTER_DENSITY = "300"
+    JXL_DEFAULT_EFFORT = "7"
+    OPTIONAL_DELEGATE_FORMATS: dict[str, tuple[str, str]] = {
+        "jxl": ("libjxl", "Installez le paquet optionnel : sudo pacman -S libjxl"),
+        "avif": ("libheif", "Installez le paquet optionnel : sudo pacman -S libheif"),
+        "heic": ("libheif", "Installez le paquet optionnel : sudo pacman -S libheif"),
+        "heif": ("libheif", "Installez le paquet optionnel : sudo pacman -S libheif"),
+    }
+    CJXL_INPUTS = {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".ppm",
+        ".pnm",
+        ".pfm",
+        ".pam",
+        ".pgx",
+        ".apng",
+        ".jxl",
+    }
+    DJXL_TARGETS = {"png", "jpg", "jpeg", "ppm", "pnm", "pfm", "pam", "pgx"}
+    MIN_QUALITY = 1
+    MAX_QUALITY = 100
+    DELEGATE_CHECK_TIMEOUT_SECONDS = 10
+
+    @classmethod
+    def _resolve_quality(cls, quality: str | int | None, target_fmt: str) -> str | None:
+        """Valide et resout le parametre de qualite en valeur numerique pour l'encodeur."""
+        if quality is None:
+            return cls.DEFAULT_QUALITIES.get(target_fmt)
+        if isinstance(quality, bool):
+            raise ConversionError(
+                f"Qualite invalide : '{quality}' (attendu : 1-100 ou high/medium/low)."
+            )
+
+        q_str = str(quality).strip()
+        if not q_str:
+            return cls.DEFAULT_QUALITIES.get(target_fmt)
+
+        presets = cls.FORMAT_QUALITY_PRESETS.get(target_fmt, cls.QUALITY_MAP)
+        preset = presets.get(q_str.lower())
+        if preset is not None:
+            return preset
+
+        try:
+            q_int = int(q_str)
+        except ValueError as exc:
+            raise ConversionError(
+                f"Qualite invalide : '{quality}' (attendu : 1-100 ou high/medium/low)."
+            ) from exc
+
+        if not (cls.MIN_QUALITY <= q_int <= cls.MAX_QUALITY):
+            raise ConversionError(
+                f"Qualite hors bornes : '{quality}' (attendu entre {cls.MIN_QUALITY} "
+                f"et {cls.MAX_QUALITY})."
+            )
+        return str(q_int)
+
+    @classmethod
+    def _magick_supports_format(cls, tool: str, fmt: str, mode: str) -> bool:
+        """Verifie si le binaire ImageMagick supporte un format optionnel en lecture/ecriture."""
+        try:
+            res = subprocess.run(
+                [tool, "-list", "format"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=cls.DELEGATE_CHECK_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+        if res.returncode != 0 or not isinstance(res.stdout, str) or not res.stdout.strip():
+            return True
+
+        pattern = re.compile(
+            rf"^\s*{re.escape(fmt.upper())}\*?\s+(?:\S+\s+)?([r-])([w-])[+-]?\s+",
+            re.MULTILINE,
+        )
+        match = pattern.search(res.stdout)
+        if not match:
+            return False
+        return match.group(1) == "r" if mode == "r" else match.group(2) == "w"
+
+    def _convert_jxl_standalone(
+        self,
+        source_path: Path,
+        target_path: Path,
+        target_fmt: str,
+        resolved_quality: str | None,
+        *,
+        lossless_jpeg: bool = False,
+    ) -> Path | None:
+        """Utilise cjxl ou djxl directement (transcodage JPEG sans perte ou repli)."""
+        source_ext = source_path.suffix.lower()
+        cmd: list[str] | None = None
+        tool_label = ""
+
+        if target_fmt == "jxl" and source_ext in self.CJXL_INPUTS:
+            cjxl = shutil.which("cjxl")
+            if cjxl:
+                cmd = [cjxl, "-e", self.JXL_DEFAULT_EFFORT]
+                if not lossless_jpeg and resolved_quality is not None:
+                    cmd.extend(["-q", resolved_quality])
+                cmd.extend([str(source_path), str(target_path)])
+                tool_label = "cjxl"
+        elif source_ext == ".jxl" and target_fmt in self.DJXL_TARGETS:
+            djxl = shutil.which("djxl")
+            if djxl:
+                cmd = [djxl, str(source_path), str(target_path)]
+                tool_label = "djxl"
+
+        if cmd is None:
+            return None
+
+        existed_before = os.path.lexists(target_path)
+        try:
+            self._run_tool(cmd, tool_label)
+        except ConversionError:
+            self._cleanup_partial_file(target_path, existed_before)
+            raise
+        return target_path
 
     def can_handle(self, source_path: Path, target_format: str) -> bool:
-        fmt = target_format.lower().lstrip(".")
+        """Indique si la conversion d'image est prise en charge."""
+        fmt = _clean_format(target_format)
         return source_path.suffix.lower() in self.SUPPORTED_INPUTS and fmt in self.SUPPORTED_TARGETS
 
-    def convert(self, source_path: Path, target_path: Path, quality: Optional[str] = None) -> Path:
+    def convert(
+        self,
+        source_path: Path,
+        target_path: Path,
+        quality: str | int | None = None,
+    ) -> Path:
+        """Convertit une image avec ImageMagick ou cjxl/djxl pour JPEG XL."""
+        source_fmt = _clean_format(source_path.suffix)
+        target_fmt = _clean_format(target_path.suffix)
+        has_explicit_quality = quality is not None and str(quality).strip() != ""
+        resolved_quality = self._resolve_quality(quality, target_fmt)
+
         tool = shutil.which("magick") or shutil.which("convert")
+
+        # Transcodage JPEG -> JXL sans perte via cjxl lorsque aucune qualite n'est forcee
+        if target_fmt == "jxl" and source_fmt in ("jpg", "jpeg") and not has_explicit_quality:
+            try:
+                transcoded = self._convert_jxl_standalone(
+                    source_path,
+                    target_path,
+                    target_fmt,
+                    resolved_quality,
+                    lossless_jpeg=True,
+                )
+                if transcoded is not None:
+                    return transcoded
+            except ConversionError as exc:
+                logger.warning(
+                    "Transcodage cjxl sans perte echoue pour %s (%s), repli ImageMagick.",
+                    source_path.name,
+                    exc,
+                )
+
+        involves_jxl = source_fmt == "jxl" or target_fmt == "jxl"
+        if involves_jxl:
+            magick_jxl_ok = bool(tool) and (
+                (source_fmt != "jxl" or self._magick_supports_format(tool, "jxl", "r"))
+                and (target_fmt != "jxl" or self._magick_supports_format(tool, "jxl", "w"))
+            )
+            if not magick_jxl_ok:
+                fallback = self._convert_jxl_standalone(
+                    source_path,
+                    target_path,
+                    target_fmt,
+                    resolved_quality,
+                )
+                if fallback is not None:
+                    return fallback
+                raise MissingToolError(*self.OPTIONAL_DELEGATE_FORMATS["jxl"])
+
         if not tool:
             raise MissingToolError("imagemagick", "Installez avec : sudo pacman -S imagemagick")
 
-        target_fmt = target_path.suffix.lower().lstrip(".")
-        cmd = [tool, str(source_path), "-auto-orient"]
+        for fmt, mode in ((source_fmt, "r"), (target_fmt, "w")):
+            if fmt != "jxl" and fmt in self.OPTIONAL_DELEGATE_FORMATS:
+                if not self._magick_supports_format(tool, fmt, mode):
+                    raise MissingToolError(*self.OPTIONAL_DELEGATE_FORMATS[fmt])
 
-        if quality:
-            q_str = str(quality).strip()
-            resolved_quality = self.QUALITY_MAP.get(q_str.lower(), q_str)
+        cmd = [tool]
+        if source_fmt == "svg":
+            svg_bg = "white" if target_fmt in self.OPAQUE_TARGETS else "none"
+            cmd.extend(["-background", svg_bg, "-density", self.SVG_RASTER_DENSITY])
+        cmd.extend([str(source_path), "-auto-orient"])
+        cmd.extend(self.FORMAT_ENCODE_ARGS.get(target_fmt, ()))
+        if resolved_quality is not None:
             cmd.extend(["-quality", resolved_quality])
-        elif target_fmt in ("jpg", "jpeg"):
-            cmd.extend(["-quality", "90"])
-        elif target_fmt == "webp":
-            cmd.extend(["-quality", "85"])
-        elif target_fmt == "avif":
-            cmd.extend(["-quality", "80"])
-
         cmd.append(str(target_path))
 
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            raise ConversionError(f"Erreur ImageMagick : {res.stderr.strip() or res.stdout.strip()}")
+        existed_before = os.path.lexists(target_path)
+        try:
+            self._run_tool(cmd, "ImageMagick")
+        except ConversionError:
+            self._cleanup_partial_file(target_path, existed_before)
+            raise
         return target_path
 
 
 class MediaAdapter(BaseAdapter):
     """Conversion audio et video via FFmpeg."""
 
-    VIDEO_INPUTS = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".wmv", ".m4v", ".ts"}
-    AUDIO_INPUTS = {".mp3", ".aac", ".flac", ".wav", ".ogg", ".m4a", ".opus", ".wma"}
-    VIDEO_TARGETS = {"mp4", "mkv", "webm"}
-    AUDIO_TARGETS = {"mp3", "aac", "flac", "wav", "ogg"}
+    VIDEO_INPUTS = {
+        ".mp4",
+        ".mkv",
+        ".webm",
+        ".avi",
+        ".mov",
+        ".flv",
+        ".wmv",
+        ".m4v",
+        ".ts",
+        ".ogv",
+        ".3gp",
+        ".mpg",
+        ".mpeg",
+        ".m2ts",
+    }
+    AUDIO_INPUTS = {
+        ".mp3",
+        ".aac",
+        ".flac",
+        ".wav",
+        ".ogg",
+        ".m4a",
+        ".opus",
+        ".wma",
+        ".aiff",
+        ".aif",
+        ".alac",
+        ".amr",
+    }
+    VIDEO_TARGETS = {"mp4", "mkv", "webm", "mov", "gif"}
+    AUDIO_TARGETS = {"mp3", "aac", "flac", "wav", "ogg", "opus", "m4a"}
+    GIF_PALETTE_FILTER = (
+        "fps=15,scale=min(720\\,iw):-1:flags=lanczos,"
+        "split[s0][s1];"
+        "[s0]palettegen=stats_mode=full[p];"
+        "[s1][p]paletteuse=dither=bayer:bayer_scale=5"
+    )
+    TARGET_CODEC_ARGS: dict[str, list[str]] = {
+        "mp4": [
+            "-c:v", "libx264", "-crf", "22", "-preset", "fast",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+        ],
+        "mkv": [
+            "-c:v", "libx264", "-crf", "22", "-preset", "fast",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+        ],
+        "webm": [
+            "-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0",
+            "-row-mt", "1", "-pix_fmt", "yuv420p",
+            "-c:a", "libopus", "-b:a", "128k", "-vbr", "on", "-compression_level", "10",
+        ],
+        "mov": [
+            "-c:v", "libx264", "-crf", "22", "-preset", "fast",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+        ],
+        "gif": ["-filter_complex", GIF_PALETTE_FILTER, "-loop", "0"],
+        "mp3": ["-vn", "-c:a", "libmp3lame", "-q:a", "2"],
+        "aac": ["-vn", "-c:a", "aac", "-b:a", "192k"],
+        "m4a": ["-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"],
+        "flac": ["-vn", "-c:a", "flac", "-compression_level", "8"],
+        "wav": ["-vn", "-c:a", "pcm_s16le"],
+        "ogg": ["-vn", "-c:a", "libvorbis", "-q:a", "6"],
+        "opus": [
+            "-vn", "-c:a", "libopus", "-b:a", "128k",
+            "-vbr", "on", "-compression_level", "10",
+        ],
+    }
 
     def can_handle(self, source_path: Path, target_format: str) -> bool:
+        """Indique si la conversion audio/video est prise en charge."""
         ext = source_path.suffix.lower()
-        fmt = target_format.lower().lstrip(".")
-        all_inputs = self.VIDEO_INPUTS | self.AUDIO_INPUTS
-        all_targets = self.VIDEO_TARGETS | self.AUDIO_TARGETS
-        return ext in all_inputs and fmt in all_targets
+        fmt = _clean_format(target_format)
+        if ext in self.VIDEO_INPUTS:
+            return fmt in (self.VIDEO_TARGETS | self.AUDIO_TARGETS)
+        if ext in self.AUDIO_INPUTS:
+            return fmt in self.AUDIO_TARGETS
+        return False
 
-    def convert(self, source_path: Path, target_path: Path, quality: Optional[str] = None) -> Path:
+    def convert(
+        self,
+        source_path: Path,
+        target_path: Path,
+        quality: str | int | None = None,
+    ) -> Path:
+        """Convertit un fichier audio ou video avec FFmpeg."""
         tool = shutil.which("ffmpeg")
         if not tool:
             raise MissingToolError("ffmpeg", "Installez avec : sudo pacman -S ffmpeg")
 
-        target_fmt = target_path.suffix.lower().lstrip(".")
-        cmd = [tool, "-v", "error", "-stats", "-y", "-i", str(source_path)]
+        target_fmt = _clean_format(target_path.suffix)
+        codec_args = self.TARGET_CODEC_ARGS.get(target_fmt)
+        if codec_args is None:
+            raise ConversionError(f"Format media cible non supporte : '{target_fmt}'.")
 
-        if target_fmt == "mp4":
-            cmd.extend(["-c:v", "libx264", "-crf", "22", "-preset", "fast", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
-        elif target_fmt == "mkv":
-            cmd.extend(["-c:v", "libx264", "-crf", "22", "-preset", "fast", "-c:a", "aac", "-b:a", "192k"])
-        elif target_fmt == "webm":
-            cmd.extend(["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-c:a", "libopus", "-b:a", "128k"])
-        elif target_fmt == "mp3":
-            cmd.extend(["-vn", "-c:a", "libmp3lame", "-b:a", "320k"])
-        elif target_fmt == "aac":
-            cmd.extend(["-vn", "-c:a", "aac", "-b:a", "256k"])
-        elif target_fmt == "flac":
-            cmd.extend(["-vn", "-c:a", "flac"])
-        elif target_fmt == "wav":
-            cmd.extend(["-vn", "-c:a", "pcm_s16le"])
-        elif target_fmt == "ogg":
-            cmd.extend(["-vn", "-c:a", "libvorbis", "-q:a", "6"])
+        if quality is not None:
+            logger.warning(
+                "L'option --quality est ignoree pour les conversions audio/video (%s).",
+                source_path.name,
+            )
 
-        cmd.append(str(target_path))
+        cmd = [
+            tool,
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            str(source_path),
+            *codec_args,
+            str(target_path),
+        ]
 
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            raise ConversionError(f"Erreur FFmpeg : {res.stderr.strip() or res.stdout.strip()}")
+        existed_before = os.path.lexists(target_path)
+        try:
+            self._run_tool(cmd, "FFmpeg")
+        except ConversionError:
+            self._cleanup_partial_file(target_path, existed_before)
+            raise
         return target_path
 
 
 class DocumentAdapter(BaseAdapter):
     """Conversion de documents via Poppler, LibreOffice ou Pandoc."""
 
-    DOC_INPUTS = {".docx", ".doc", ".odt", ".rtf", ".txt", ".md"}
-    IMAGE_TARGETS = {"png", "jpg", "jpeg"}
+    OFFICE_PDF_INPUTS = {
+        ".docx",
+        ".doc",
+        ".odt",
+        ".rtf",
+        ".txt",
+        ".md",
+        ".html",
+        ".htm",
+        ".xlsx",
+        ".xls",
+        ".ods",
+        ".pptx",
+        ".ppt",
+        ".odp",
+        ".csv",
+    }
+    PANDOC_PDF_INPUTS = {".md", ".epub", ".rst", ".org", ".tex"}
+    PANDOC_INPUTS = {
+        ".docx",
+        ".odt",
+        ".rtf",
+        ".html",
+        ".htm",
+        ".txt",
+        ".md",
+        ".epub",
+        ".rst",
+        ".org",
+        ".tex",
+    }
+    PANDOC_TARGETS = {"md", "docx", "html", "odt", "epub", "rtf", "txt"}
+    PANDOC_STANDALONE_TARGETS = {"html", "rtf"}
+    PDF_IMAGE_FORMATS: dict[str, tuple[str, str]] = {
+        "png": ("-png", "png"),
+        "jpg": ("-jpeg", "jpg"),
+        "jpeg": ("-jpeg", "jpg"),
+        "tiff": ("-tiff", "tif"),
+    }
+    IMAGE_TARGETS = set(PDF_IMAGE_FORMATS)
+    PDF_DPI = "150"
+    PDF_JPEG_QUALITY = "88"
+    PDF_ENGINES = ("typst", "weasyprint", "pdflatex", "xelatex", "wkhtmltopdf")
+    OFFICE_CANDIDATES = (
+        "libreoffice",
+        "soffice",
+        "openoffice",
+        "ooffice",
+        "/opt/openoffice4/program/soffice",
+        "/usr/lib/libreoffice/program/soffice",
+    )
 
-    @staticmethod
-    def _get_office_tool() -> Optional[str]:
-        candidates = [
-            "libreoffice",
-            "soffice",
-            "openoffice",
-            "ooffice",
-            "/opt/openoffice4/program/soffice",
-            "/usr/lib/libreoffice/program/soffice",
-        ]
-        for candidate in candidates:
-            found = shutil.which(candidate) if not candidate.startswith("/") else (candidate if Path(candidate).is_file() else None)
-            if found:
-                return found
+    @classmethod
+    def _get_office_tool(cls) -> str | None:
+        """Recherche un binaire LibreOffice ou OpenOffice disponible sur le systeme."""
+        for candidate in cls.OFFICE_CANDIDATES:
+            if candidate.startswith("/"):
+                if Path(candidate).is_file():
+                    return candidate
+            else:
+                found = shutil.which(candidate)
+                if found:
+                    return found
         return None
 
     def can_handle(self, source_path: Path, target_format: str) -> bool:
+        """Indique si la conversion de document est prise en charge."""
         ext = source_path.suffix.lower()
-        fmt = target_format.lower().lstrip(".")
+        fmt = _clean_format(target_format)
         if ext == ".pdf" and fmt in self.IMAGE_TARGETS:
             return True
-        if ext in self.DOC_INPUTS and fmt == "pdf":
+        if (ext in self.OFFICE_PDF_INPUTS or ext in self.PANDOC_PDF_INPUTS) and fmt == "pdf":
             return True
-        if ext == ".md" and fmt in ("docx", "html", "pdf"):
-            return True
-        if ext in (".docx", ".odt", ".rtf", ".html", ".txt") and fmt in ("md", "docx", "html"):
+        if ext in self.PANDOC_INPUTS and fmt in self.PANDOC_TARGETS:
             return True
         return False
 
-    def convert(self, source_path: Path, target_path: Path, quality: Optional[str] = None) -> Path:
+    def _convert_pdf_to_images(
+        self,
+        source_path: Path,
+        target_path: Path,
+        target_fmt: str,
+    ) -> Path:
+        """Extrait les pages d'un PDF en images PNG, JPEG ou TIFF via pdftoppm."""
+        tool = shutil.which("pdftoppm")
+        if not tool:
+            raise MissingToolError("poppler", "Installez avec : sudo pacman -S poppler")
+
+        flag, ext_suffix = self.PDF_IMAGE_FORMATS[target_fmt]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            prefix = str(tmp_path / target_path.stem)
+            cmd = [tool, flag, "-r", self.PDF_DPI]
+            if target_fmt in ("jpg", "jpeg"):
+                cmd.extend(["-jpegopt", f"quality={self.PDF_JPEG_QUALITY}"])
+            cmd.extend(["--", str(source_path), prefix])
+            self._run_tool(cmd, "pdftoppm")
+
+            pages = sorted(tmp_path.glob(f"{target_path.stem}-*.{ext_suffix}"))
+            if not pages:
+                raise ConversionError(
+                    f"pdftoppm n'a produit aucune image pour {source_path.name}."
+                )
+
+            if len(pages) == 1:
+                shutil.move(str(pages[0]), str(target_path))
+                return target_path
+
+            moved_pages: list[Path] = []
+            for page in pages:
+                page_suffix = page.stem[len(target_path.stem):]
+                filename = f"{target_path.stem}{page_suffix}{target_path.suffix}"
+                unique_dest = NamingResolver.get_unique_path(target_path.parent / filename)
+                shutil.move(str(page), str(unique_dest))
+                moved_pages.append(unique_dest)
+            return moved_pages[0]
+
+    def _try_pandoc_to_pdf(
+        self,
+        source_path: Path,
+        target_path: Path,
+    ) -> tuple[bool, str | None, str | None]:
+        """Tente la conversion vers PDF via Pandoc et un moteur PDF optionnel."""
+        pandoc_tool = shutil.which("pandoc")
+        if not pandoc_tool:
+            return False, None, None
+
+        pdf_engine = next(
+            (path for engine in self.PDF_ENGINES if (path := shutil.which(engine))),
+            None,
+        )
+        cmd = [pandoc_tool]
+        if pdf_engine:
+            cmd.append(f"--pdf-engine={pdf_engine}")
+        cmd.extend(["-o", str(target_path), "--", str(source_path)])
+
+        existed_before = os.path.lexists(target_path)
+        try:
+            self._run_tool(cmd, "Pandoc")
+            return True, None, pdf_engine
+        except ConversionError as exc:
+            self._cleanup_partial_file(target_path, existed_before)
+            logger.warning(
+                "Pandoc a echoue pour %s (%s), tentative via suite bureautique.",
+                source_path.name,
+                exc,
+            )
+            return False, str(exc), pdf_engine
+
+    def _convert_to_pdf(self, source_path: Path, target_path: Path, ext: str) -> Path:
+        """Convertit un document vers PDF via Pandoc ou LibreOffice/OpenOffice."""
+        pandoc_error: str | None = None
+        pdf_engine: str | None = None
+
+        if ext in self.PANDOC_PDF_INPUTS:
+            succeeded, pandoc_error, pdf_engine = self._try_pandoc_to_pdf(
+                source_path,
+                target_path,
+            )
+            if succeeded:
+                return target_path
+            if ext not in self.OFFICE_PDF_INPUTS:
+                if pandoc_error and pdf_engine:
+                    raise ConversionError(pandoc_error)
+                raise MissingToolError(
+                    "pandoc / typst",
+                    "Installez les paquets optionnels : sudo pacman -S pandoc-cli typst",
+                )
+
+        office_tool = self._get_office_tool()
+        if not office_tool:
+            if pandoc_error and pdf_engine:
+                raise ConversionError(pandoc_error)
+            if ext == ".md":
+                raise MissingToolError(
+                    "typst / libreoffice",
+                    "Pour convertir du Markdown en PDF, installez typst "
+                    "(sudo pacman -S typst) ou LibreOffice/OpenOffice "
+                    "(sudo pacman -S libreoffice-fresh).",
+                )
+            raise MissingToolError(
+                "libreoffice/openoffice",
+                "Installez LibreOffice ou OpenOffice (ex: sudo pacman -S libreoffice-fresh)",
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            profile_uri = (tmp_path / "lo_profile").as_uri()
+            out_dir = tmp_path / "out"
+            out_dir.mkdir()
+            cmd = [
+                office_tool,
+                f"-env:UserInstallation={profile_uri}",
+                "--headless",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                str(out_dir),
+                str(source_path),
+            ]
+            tool_name = Path(office_tool).name
+            self._run_tool(cmd, tool_name)
+
+            pdfs = list(out_dir.glob("*.pdf"))
+            if not pdfs:
+                raise ConversionError(
+                    f"{tool_name} n'a produit aucun fichier PDF pour {source_path.name}"
+                )
+            shutil.move(str(pdfs[0]), str(target_path))
+        return target_path
+
+    def _convert_with_pandoc(self, source_path: Path, target_path: Path) -> Path:
+        """Convertit un document texte/markup via Pandoc."""
+        tool = shutil.which("pandoc")
+        if not tool:
+            raise MissingToolError("pandoc", "Installez avec : sudo pacman -S pandoc-cli")
+
+        target_fmt = _clean_format(target_path.suffix)
+        cmd = [tool]
+        if target_fmt in self.PANDOC_STANDALONE_TARGETS:
+            cmd.append("-s")
+        cmd.extend(["-o", str(target_path), "--", str(source_path)])
+        existed_before = os.path.lexists(target_path)
+        try:
+            self._run_tool(cmd, "Pandoc")
+        except ConversionError:
+            self._cleanup_partial_file(target_path, existed_before)
+            raise
+        return target_path
+
+    def convert(
+        self,
+        source_path: Path,
+        target_path: Path,
+        quality: str | int | None = None,
+    ) -> Path:
+        """Dispatche la conversion de document vers le moteur adapte."""
+        if quality is not None:
+            logger.warning(
+                "L'option --quality est ignoree pour les conversions de documents (%s).",
+                source_path.name,
+            )
+
         ext = source_path.suffix.lower()
-        target_fmt = target_path.suffix.lower().lstrip(".")
+        target_fmt = _clean_format(target_path.suffix)
 
         if ext == ".pdf" and target_fmt in self.IMAGE_TARGETS:
-            tool = shutil.which("pdftoppm")
-            if not tool:
-                raise MissingToolError("poppler", "Installez avec : sudo pacman -S poppler")
+            return self._convert_pdf_to_images(source_path, target_path, target_fmt)
+        if (ext in self.OFFICE_PDF_INPUTS or ext in self.PANDOC_PDF_INPUTS) and target_fmt == "pdf":
+            return self._convert_to_pdf(source_path, target_path, ext)
+        if ext in self.PANDOC_INPUTS and target_fmt in self.PANDOC_TARGETS:
+            return self._convert_with_pandoc(source_path, target_path)
 
-            flag = "-png" if target_fmt == "png" else "-jpeg"
-            prefix = str(target_path.parent / target_path.stem)
-            cmd = [tool, flag, "-r", "150", str(source_path), prefix]
-            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            if res.returncode != 0:
-                raise ConversionError(f"Erreur pdftoppm : {res.stderr.strip() or res.stdout.strip()}")
-
-            ext_suffix = "jpg" if target_fmt in ("jpg", "jpeg") else "png"
-            single_page = Path(f"{prefix}-1.{ext_suffix}")
-            if single_page.exists():
-                next_page = Path(f"{prefix}-2.{ext_suffix}")
-                if not next_page.exists():
-                    single_page.replace(target_path)
-                    return target_path
-            return target_path
-
-        if ext in self.DOC_INPUTS and target_fmt == "pdf":
-            if ext == ".md" and shutil.which("pandoc"):
-                pdf_engine = (
-                    shutil.which("typst")
-                    or shutil.which("weasyprint")
-                    or shutil.which("pdflatex")
-                    or shutil.which("xelatex")
-                    or shutil.which("wkhtmltopdf")
-                )
-                tool = shutil.which("pandoc")
-                cmd = [tool, str(source_path), "-o", str(target_path)]
-                if pdf_engine:
-                    cmd.insert(1, f"--pdf-engine={pdf_engine}")
-                res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                if res.returncode == 0:
-                    return target_path
-
-            tool = self._get_office_tool()
-            if not tool:
-                if ext == ".md":
-                    raise MissingToolError("typst / libreoffice", "Pour convertir du Markdown en PDF, installez typst (sudo pacman -S typst) ou LibreOffice/OpenOffice (sudo pacman -S libreoffice-fresh).")
-                raise MissingToolError("libreoffice/openoffice", "Installez LibreOffice ou OpenOffice (ex: sudo pacman -S libreoffice-fresh)")
-
-            with tempfile.TemporaryDirectory() as tmpdir:
-                cmd = [tool, "--headless", "--convert-to", "pdf", "--outdir", tmpdir, str(source_path)]
-                res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                tool_name = Path(tool).name
-                if res.returncode != 0:
-                    raise ConversionError(f"Erreur {tool_name} : {res.stderr.strip() or res.stdout.strip()}")
-
-                pdfs = list(Path(tmpdir).glob("*.pdf"))
-                if not pdfs:
-                    raise ConversionError(f"{tool_name} n'a produit aucun fichier PDF pour {source_path.name}")
-                shutil.move(str(pdfs[0]), str(target_path))
-            return target_path
-
-        if ext in self.DOC_INPUTS and target_fmt in ("md", "docx", "html"):
-            tool = shutil.which("pandoc")
-            if not tool:
-                raise MissingToolError("pandoc", "Installez avec : sudo pacman -S pandoc-cli")
-            cmd = [tool, str(source_path), "-o", str(target_path)]
-            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            if res.returncode != 0:
-                raise ConversionError(f"Erreur Pandoc : {res.stderr.strip() or res.stdout.strip()}")
-            return target_path
-
-        raise ConversionError(f"Aucun outil disponible pour convertir {source_path} en {target_fmt}")
+        raise ConversionError(
+            f"Aucun outil disponible pour convertir {source_path} en {target_fmt}"
+        )
 
 
 class ConversionDispatcher:
     """Orchestration de la conversion, resolution des adaptateurs et parallelisme."""
 
-    def __init__(self):
-        self.adapters = [
+    MAX_WORKERS = 4
+    MAX_DISPLAYED_ERRORS = 3
+
+    def __init__(self) -> None:
+        """Initialise les adaptateurs disponibles et l'etat de reservation thread-safe."""
+        self.adapters: list[BaseAdapter] = [
             ImageAdapter(),
             MediaAdapter(),
             DocumentAdapter(),
@@ -334,49 +930,87 @@ class ConversionDispatcher:
         self.reserved_paths: set[Path] = set()
 
     def get_adapter(self, source_path: Path, target_format: str) -> BaseAdapter:
+        """Selectionne le premier adaptateur compatible avec le fichier et le format cible."""
         for adapter in self.adapters:
             if adapter.can_handle(source_path, target_format):
                 return adapter
-        raise ConversionError(f"Aucune regle de conversion disponible pour '{source_path.suffix}' vers '{target_format}'.")
-
-    def convert_single(self, source_path: Path, target_format: str, output_dir: Optional[Path] = None, quality: Optional[str] = None, reserved_paths: Optional[set[Path]] = None) -> Path:
-        if not source_path.exists():
-            raise ConversionError(f"Le fichier source n'existe pas : {source_path}")
-
-        fmt_ext = f".{target_format.lower().lstrip('.')}"
-        is_same_dir = (
-            output_dir is None
-            or output_dir == source_path.parent
-            or (output_dir is not None and output_dir.resolve() == source_path.resolve().parent)
+        raise ConversionError(
+            f"Aucune regle de conversion disponible pour "
+            f"'{source_path.suffix}' vers '{target_format}'."
         )
-        if source_path.suffix.lower() == fmt_ext and is_same_dir:
-            raise ConversionError(f"Le fichier source '{source_path.name}' est deja au format {target_format.upper().lstrip('.')}.")
 
-        adapter = self.get_adapter(source_path, target_format)
-        target_path = NamingResolver.resolve_target_path(source_path, target_format, output_dir=output_dir)
+    def convert_single(
+        self,
+        source_path: Path,
+        target_format: str,
+        options: ConversionOptions | None = None,
+    ) -> Path:
+        """Valide, reserve le chemin cible et convertit un unique fichier."""
+        opts = options or ConversionOptions()
+        resolved_source = source_path.resolve()
+
+        if not resolved_source.exists():
+            raise ConversionError(f"Le fichier source n'existe pas : {source_path}")
+        if not resolved_source.is_file():
+            raise ConversionError(f"Le chemin source n'est pas un fichier : {source_path}")
+
+        normalized_fmt = _normalize_format(target_format)
+        fmt_ext = f".{normalized_fmt}"
+        resolved_out_dir = opts.output_dir.resolve() if opts.output_dir is not None else None
+
+        is_same_dir = resolved_out_dir is None or resolved_out_dir == resolved_source.parent
+        if resolved_source.suffix.lower() == fmt_ext and is_same_dir:
+            raise ConversionError(
+                f"Le fichier source '{resolved_source.name}' est deja au format "
+                f"{normalized_fmt.upper()}."
+            )
+
+        adapter = self.get_adapter(resolved_source, normalized_fmt)
+        target_path = NamingResolver.resolve_target_path(
+            resolved_source,
+            normalized_fmt,
+            output_dir=resolved_out_dir,
+        )
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._lock:
-            pool = self.reserved_paths if reserved_paths is None else reserved_paths
-            unique_target = NamingResolver.get_unique_path(target_path, reserved_paths=pool)
-            pool.add(unique_target)
-        return adapter.convert(source_path, unique_target, quality=quality)
 
-    def run_batch(self, sources: list[Path], target_format: str, output_dir: Optional[Path] = None, quality: Optional[str] = None, silent: bool = False) -> int:
+        with self._lock:
+            unique_target = NamingResolver.get_unique_path(
+                target_path,
+                reserved_paths=self.reserved_paths,
+            )
+            reserved_key = unique_target.resolve()
+            self.reserved_paths.add(reserved_key)
+
+        try:
+            return adapter.convert(resolved_source, unique_target, quality=opts.quality)
+        except Exception:
+            with self._lock:
+                self.reserved_paths.discard(reserved_key)
+            raise
+
+    def run_batch(
+        self,
+        sources: list[Path],
+        target_format: str,
+        options: ConversionOptions | None = None,
+    ) -> int:
+        """Convertit une liste de fichiers en parallele et retourne le code de sortie."""
         if not sources:
             return 0
 
+        opts = options or ConversionOptions()
         with self._lock:
             self.reserved_paths.clear()
 
-        Notifier.send_start(count=len(sources), target_format=target_format, silent=silent)
+        Notifier.send_start(count=len(sources), target_format=target_format, silent=opts.silent)
 
         successes: list[Path] = []
         errors: list[str] = []
 
-        max_workers = min(4, os.cpu_count() or 1)
+        max_workers = min(self.MAX_WORKERS, os.cpu_count() or 1)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             future_to_file = {
-                executor.submit(self.convert_single, src, target_format, output_dir, quality): src
+                executor.submit(self.convert_single, src, target_format, opts): src
                 for src in sources
             }
             for future in concurrent.futures.as_completed(future_to_file):
@@ -384,52 +1018,88 @@ class ConversionDispatcher:
                 try:
                     out = future.result()
                     successes.append(out)
-                except Exception as e:
-                    errors.append(f"{src.name}: {str(e)}")
+                except (ConversionError, OSError) as exc:
+                    err_line = f"{src.name}: {exc}"
+                    logger.error("%s", err_line)
+                    errors.append(err_line)
+                except Exception as exc:
+                    err_line = f"{src.name}: {exc}"
+                    logger.exception("Erreur inattendue lors de la conversion de %s", src)
+                    errors.append(err_line)
 
         if successes:
             sample = successes[0] if len(successes) == 1 else None
-            Notifier.send_success(success_count=len(successes), target_format=target_format, sample_file=sample)
+            Notifier.send_success(
+                success_count=len(successes),
+                target_format=target_format,
+                sample_file=sample,
+            )
 
         if errors:
-            err_msg = "\n".join(errors[:3])
-            if len(errors) > 3:
-                err_msg += f"\n... et {len(errors) - 3} autre(s) erreur(s)."
+            displayed = errors[: self.MAX_DISPLAYED_ERRORS]
+            err_msg = "\n".join(displayed)
+            remaining = len(errors) - self.MAX_DISPLAYED_ERRORS
+            if remaining > 0:
+                err_msg += f"\n... et {remaining} autre(s) erreur(s)."
             Notifier.send_error(err_msg)
-            return 1 if not successes else 0
+            return 1
 
         return 0
 
 
-def cli_main(argv: Optional[list[str]] = None) -> int:
+def _configure_logging() -> None:
+    """Configure la journalisation CLI sur stderr sans dupliquer les handlers."""
+    if logger.handlers:
+        return
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("dolphin-convert: %(levelname)s: %(message)s"))
+    logger.addHandler(handler)
+    logger.setLevel(logging.WARNING)
+    logger.propagate = False
+
+
+def cli_main(argv: list[str] | None = None) -> int:
+    """Point d'entree principal en ligne de commande."""
+    _configure_logging()
     parser = argparse.ArgumentParser(
         prog="dolphin-convert",
-        description="Convertisseur de fichiers universel integre pour Dolphin (KDE Plasma)."
+        description="Convertisseur de fichiers universel integre pour Dolphin (KDE Plasma).",
     )
-    parser.add_argument("-f", "--format", required=True, help="Format cible (ex: webp, png, jpg, mp4, mp3, pdf)")
+    parser.add_argument(
+        "-f",
+        "--format",
+        required=True,
+        help="Format cible (ex: webp, png, jpg, mp4, mp3, pdf)",
+    )
     parser.add_argument("-q", "--quality", help="Niveau de qualite (ex: 80, high, medium)")
     parser.add_argument("-o", "--output-dir", help="Repertoire de sortie (defaut : dossier source)")
-    parser.add_argument("--silent", action="store_true", help="Desactiver la notification de demarrage")
+    parser.add_argument(
+        "--silent",
+        action="store_true",
+        help="Desactiver la notification de demarrage",
+    )
     parser.add_argument("files", nargs="+", help="Chemins des fichiers a convertir")
 
     try:
         args = parser.parse_args(argv)
-    except SystemExit as e:
-        return e.code if isinstance(e.code, int) else 2
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 2
 
     source_paths = [Path(f).resolve() for f in args.files]
     out_dir = Path(args.output_dir).resolve() if args.output_dir else None
+    options = ConversionOptions(
+        output_dir=out_dir,
+        quality=args.quality,
+        silent=args.silent,
+    )
 
     dispatcher = ConversionDispatcher()
     return dispatcher.run_batch(
         sources=source_paths,
         target_format=args.format,
-        output_dir=out_dir,
-        quality=args.quality,
-        silent=args.silent
+        options=options,
     )
 
 
 if __name__ == "__main__":
     sys.exit(cli_main(sys.argv[1:]))
-
